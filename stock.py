@@ -1546,14 +1546,14 @@ def annotate_print_stock(orders, progress=None, save_snap=False):
             pnames.setdefault(e["product_no"], e["product_name"])
 
     def unit_of(pno):
-        """카페24 상품명의 단위 → ('개', 1) / ('조', 2) / ('쌍', 2). 묶음((10개) 등)·세트 등은 None (숫자만)"""
-        u = cafe24_unit(pnames.get(pno, ""), units=units)
-        if u.get("n") != 1 or not u.get("pcs"):
-            return None
-        if u["pcs"] == 1:
+        """카페24 상품명의 단위 → ('개', 1) / ('조', 2) / ('쌍', 2) / ('묶음', 10). 단위를 못 읽으면 None (숫자만)"""
+        name = pnames.get(pno, "")
+        su = stock_unit(name, units=units)              # 조·쌍·묶음 → 사입 목록과 같은 기준
+        if su:
+            return (su[1], su[0])
+        u = cafe24_unit(name, units=units)
+        if u.get("n") == 1 and u.get("pcs") == 1:
             return ("개", 1)
-        if u["pcs"] == 2:
-            return ("쌍", 2) if u["word"] in ("쌍", "pair", "pairs") else ("조", 2)
         return None
     for o, plan in zip(orders, plans):
         o["_stock_time"] = when
