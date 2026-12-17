@@ -1110,12 +1110,53 @@ def drop_unit(text):
     return _UNIT_TAIL.sub("", t).rstrip() or t
 
 
+def stock_unit(product_name, units=None):
+    """카페24 재고 1이 낱개 몇 개인지: '귀걸이 (1조)' → (2, '조') / '(1쌍)' → (2, '쌍') / '(10개)' → (10, '묶음').
+    낱개(1개)이거나 단위를 못 읽으면 None"""
+    try:
+        u = cafe24_unit(product_name or "", units=units)
+    except Exception:
+        return None
+    pcs = u.get("pcs")
+    if not isinstance(pcs, (int, float)) or pcs <= 1 or int(pcs) != pcs:
+        return None
+    w = str(u.get("word") or "")
+    if u.get("n") == 1 and (w in ("조", "쌍") or w.lower() in ("pair", "pairs")):
+        name = "조" if w == "조" else "쌍"
+    else:
+        name = "묶음"
+    return int(pcs), name
+
+
+def unit_n(n, su):
+    """재고 수에 카페24 단위: 1 → '1조' / '1묶음' / 단위 없으면 '1'"""
+    return f"{n}{su[1]}" if su and isinstance(n, int) else f"{n}"
+
+
+def unit_qty(n, su):
+    """재고 수 → '1조(2개)' / '1묶음(10개)' / '3개'"""
+    if su and isinstance(n, int):
+        return f"{n}{su[1]}({n * su[0]}개)"
+    return f"{n}개"
+
+
+def pcs_of(n, su):
+    """재고 수 → 낱개 수"""
+    return n * su[0] if su and isinstance(n, int) else n
+
+
 def short_line(it, detail=True):
-    """사입 목록 한 줄: 상품명 - 옵션 * 사입수량개 (필요 N / 재고 M)  — 사입수량 = 재고로 못 채운 주문들의 필요 수 합
-    상품명·옵션 끝의 판매 단위 '(1개)' 등은 뺌. detail=False면 괄호 (필요/재고) 없이"""
+    """사입 목록 한 줄: 상품명 - 옵션 * 사입할 낱개 수 (필요 N / 재고 M)  — 사입수량 = 재고로 못 채운 주문들의 필요 수 합.
+    카페24 단위가 조·쌍·묶음이면 낱개로 바꿔 적음: 귀걸이 1조 부족 → '* 2개 (1조 · 필요 1조 / 재고 0조)'
+    상품명·옵션 끝의 판매 단위 '(1개)' 등은 뺌. detail=False면 괄호 없이"""
+    su = stock_unit(it["product_name"])
     ov = drop_unit(opt_values(it["label"]))
-    line = drop_unit(it["product_name"]) + (f" - {ov}" if ov else "") + f" * {it['short']}개"
-    return line + (f" (필요 {it['need']} / 재고 {it['stock']})" if detail else "")
+    line = drop_unit(it["product_name"]) + (f" - {ov}" if ov else "") + f" * {pcs_of(it['short'], su)}개"
+    if not detail:
+        return line
+    if su:
+        return line + f" ({unit_n(it['short'], su)} · 필요 {unit_n(it['need'], su)} / 재고 {unit_n(it['stock'], su)})"
+    return line + f" (필요 {it['need']} / 재고 {it['stock']})"
 
 
 def load_shortage():
@@ -1226,8 +1267,10 @@ def preview(rows, stock):
             cnt["plenty"] += 1
         elif key in short_keys:
             buy = next(x["short"] for x in short if (x["product_no"], x["variant"]) == key)
+            su = stock_unit(a["product_name"])
             it.update(state="short", n=a["n"], after=0,
-                      note=f"재고 부족 (필요 {a['n']} / 재고 {before}) → 0으로 맞추고 사입 목록에 {buy}개")
+                      note=f"재고 부족 (필요 {unit_n(a['n'], su)} / 재고 {unit_n(before, su)}) → 0으로 맞추고 "
+                           f"사입 목록에 {unit_qty(buy, su)}")
             cnt["short"] += 1
         else:
             it.update(state="ded", n=n, after=before - n,
@@ -1237,7 +1280,7 @@ def preview(rows, stock):
     order = {"short": 0, "short_row": 1, "unknown": 2, "ded": 3, "plenty": 4, "skip": 5}
     items.sort(key=lambda x: order.get(x["state"], 9))
     return {"items": items, "counts": cnt, "nothing": len(nothing), "manual": len(manual),
-            "short_lines": 0, "buy": sum(x["short"] for x in short), "lines": len(rows)}
+            "short_lines": 0, "buy": sum(pcs_of(x["short"], stock_unit(x["product_name"])) for x in short), "lines": len(rows)}
 
 
 def apply(rows, practice=True, progress=None):
@@ -1293,7 +1336,8 @@ def apply(rows, practice=True, progress=None):
     save_queue(q)
     if short:
         op.log.info(f"[재고 차감] 재고 부족 품목 {len(short)}개 → 0으로 맞추고 사입 목록에 "
-                    + ", ".join(f"{x['label'] or x['product_name'][:20]} {x['short']}개" for x in short[:10]))
+                    + ", ".join(f"{x['label'] or x['product_name'][:20]} {unit_qty(x['short'], stock_unit(x['product_name']))}"
+                              for x in short[:10]))
     need = {r["tid"]: {(pno, code) for pno, code, _l, _n in r["ded"]} for r in rows}
     try:
         for i, ((pno, code), a) in enumerate(agg.items(), 1):
@@ -1360,7 +1404,8 @@ def apply(rows, practice=True, progress=None):
     for it in short:
         results.append({"label": it["label"], "product_name": it["product_name"], "before": it["stock"],
                         "after": 0, "n": it["need"],
-                        "note": f"재고 부족 — 필요 {it['need']} / 재고 {it['stock']} → 0으로 맞춤, 사입 목록 {it['short']}개"})
+                        "note": (lambda su: f"재고 부족 — 필요 {unit_n(it['need'], su)} / 재고 {unit_n(it['stock'], su)} "
+                                            f"→ 0으로 맞춤, 사입 목록 {unit_qty(it['short'], su)}")(stock_unit(it["product_name"]))})
     # 직접 차감: 자동 부분이 없거나 다 끝난 줄 → '직접 차감 대기'로
     ready = [r for r in manual_rows if r["tid"] in only_manual or r["tid"] in {x["tid"] for x in rows}]
     if not practice and only_manual:

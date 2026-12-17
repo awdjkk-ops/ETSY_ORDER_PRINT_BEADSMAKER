@@ -793,7 +793,9 @@ class StockTab(ttk.Frame):
             if r["status"] == "partial":
                 st, tag = "⚠ 일부만 차감됨 → 기록 되돌리기", "partial"
             elif r.get("short") and not r["why"]:
-                st, tag = f"⚠ 재고 부족 (필요 {r['short']['need']} / 재고 {r['short']['stock']})", "partial"
+                su = S.stock_unit(r.get("product_name", ""))
+                st, tag = (f"⚠ 재고 부족 (필요 {S.unit_n(r['short']['need'], su)} / "
+                           f"재고 {S.unit_n(r['short']['stock'], su)})", "partial")
             elif r["why"] == "코드 다름" and r.get("code"):
                 st, tag = f"⚠ 코드 다름 ({r['code'][0]} ↔ {r['code'][1]})", "need"
             elif r["why"]:
@@ -2132,7 +2134,8 @@ class ShortageWindow(tk.Toplevel):
         cb.grid(row=0, column=1, sticky="n", padx=(10, 0))
         ttk.Button(cb, text="사입목록 전체 복사", style="Accent.TButton", command=self.copy).pack(fill="x")
         ttk.Button(cb, text="사입 목록 필요개수만 복사", command=self.copy_need).pack(fill="x", pady=(6, 0))
-        hint(cp, "형식: 상품명 - 옵션 * 사입할 수량개 (필요 / 차감 전 재고). 상품명 끝의 판매 단위 '(1개)' 등은 뺐습니다.\n"
+        hint(cp, "형식: 상품명 - 옵션 * 사입할 낱개 수 (필요 / 차감 전 재고). 상품명 끝의 판매 단위 '(1개)' 등은 뺐습니다. "
+                 "카페24 단위가 조·쌍·묶음이면 낱개로 바꿔 적습니다 (예: 귀걸이 1조 부족 → * 2개 (1조 · 필요 1조 / 재고 0조)).\n"
                  "사입할 수량 = 있는 재고로 다 채울 수 없는 주문들의 수량 전체 (예: 20개 주문 + 10개 주문에 재고 10 → "
                  "10개 주문은 재고로 채우고 사입 20개). [필요개수만 복사]는 뒤의 괄호 없이 복사합니다.",
              row=1, column=0, columnspan=2, sticky="w", pady=(4, 0), wrap=880)
@@ -2166,14 +2169,15 @@ class ShortageWindow(tk.Toplevel):
         self.tree.delete(*self.tree.get_children())
         for k, it in enumerate(self.items):
             ov = S.opt_values(it["label"])
+            su = S.stock_unit(it["product_name"])          # 귀걸이 (1조) 등 → 낱개 수도 함께
             self.tree.insert("", "end", iid=f"i{k}", tags=("item",), values=(
-                f"{it['product_name']}" + (f" - {ov}" if ov else ""), it["need"],
-                f"재고 {it['stock']} → 0 · 사입 {it['short']}개"))
+                f"{it['product_name']}" + (f" - {ov}" if ov else ""), S.unit_n(it["need"], su),
+                f"재고 {S.unit_n(it['stock'], su)} → 0 · 사입 {S.unit_qty(it['short'], su)}"))
             for o in it["orders"]:
                 cov = o.get("covered")
                 self.tree.insert("", "end", iid=f"o{k}:{o['tid']}", tags=() if cov else ("buy",), values=(
-                    f"     주문 {o['receipt_id']}  {o['name']}  ·  {o['title'][:40]}", o["n"],
-                    "재고로 채움" if cov else f"사입 필요 {o['n']}개"))
+                    f"     주문 {o['receipt_id']}  {o['name']}  ·  {o['title'][:40]}", S.unit_n(o["n"], su),
+                    "재고로 채움" if cov else f"사입 필요 {S.unit_qty(o['n'], su)}"))
 
     def copy(self):
         self.clipboard_clear()
