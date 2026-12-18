@@ -11,6 +11,7 @@ import re
 import threading
 import time
 
+import autodeduct as AD
 import backup as BK
 import cafe24 as C
 import orderprint as op
@@ -73,10 +74,133 @@ def center_on(win, w, h):
         win.geometry(f"{w}x{h}")
 
 
+FIT_MAX = 700          # 내용에 맞춰 넓힐 때 칸 하나의 최대 너비
+FIT_ROWS = 1500        # 너비를 잴 때 보는 줄 수 (많으면 앞쪽만)
+
+
+def _tree_fonts(tree):
+    st = ttk.Style()
+    out = []
+    for name in ("Treeview", "Treeview.Heading"):
+        f = st.lookup(name, "font") or "TkDefaultFont"
+        try:
+            out.append(tkfont.Font(root=tree, font=f))
+        except tk.TclError:
+            out.append(tkfont.nametofont("TkDefaultFont"))
+    return out
+
+
+def _fit_columns(tree):
+    """칸 너비를 내용에 맞춤: 처음 정한 너비보다 좁아지지 않고 FIT_MAX까지 넓어짐. 손으로 조절한 칸은 그대로"""
+    tree._fit_job = None
+    try:
+        if not tree.winfo_exists():
+            return
+        cols = list(tree["columns"])
+        if not cols:
+            return
+        body, head = _tree_fonts(tree)
+        need = {c: head.measure(str(tree.heading(c, "text"))) + 24 for c in cols}
+        stack, n = list(tree.get_children("")), 0
+        while stack and n < FIT_ROWS:
+            iid = stack.pop(0)
+            n += 1
+            vals = tree.item(iid, "values")
+            for k, c in enumerate(cols):
+                if k < len(vals):
+                    w = body.measure(str(vals[k])) + 18
+                    if w > need[c]:
+                        need[c] = w
+            if tree.item(iid, "open"):
+                stack[0:0] = list(tree.get_children(iid))
+        for c in cols:
+            if c in tree._user_w:
+                continue
+            w = min(max(tree._base_w.get(c, 40), need[c]), FIT_MAX)
+            tree._set_w[c] = w
+            if c == cols[-1]:
+                tree.column(c, width=w, minwidth=w)
+            else:
+                tree.column(c, width=w)
+    except tk.TclError:
+        pass
+
+
+def _fit_soon(tree):
+    if getattr(tree, "_fit_job", None):
+        try:
+            tree.after_cancel(tree._fit_job)
+        except tk.TclError:
+            pass
+    try:
+        tree._fit_job = tree.after(80, lambda: _fit_columns(tree))
+    except tk.TclError:
+        pass
+
+
+def _wrap_fill(tree):
+    """표에 줄을 넣거나 지울 때마다 칸 너비를 다시 맞춤"""
+    ins, dele, item = tree.insert, tree.delete, tree.item
+
+    def insert(*a, **k):
+        r = ins(*a, **k)
+        _fit_soon(tree)
+        return r
+
+    def delete(*a, **k):
+        r = dele(*a, **k)
+        _fit_soon(tree)
+        return r
+
+    def item_(*a, **k):
+        r = item(*a, **k)
+        if "values" in k:
+            _fit_soon(tree)
+        return r
+    tree.insert, tree.delete, tree.item = insert, delete, item_
+
+
+def _track_user(tree):
+    """칸 경계를 끌어서 바꾼 너비는 기억 (목록을 새로 고쳐도 다시 줄이거나 늘리지 않음)"""
+    def release(e):
+        try:
+            if tree.identify_region(e.x, e.y) != "separator" and not getattr(tree, "_drag", False):
+                return
+        except tk.TclError:
+            return
+        tree._drag = False
+        for c in tree["columns"]:
+            w = int(tree.column(c, "width"))
+            if w != tree._set_w.get(c, w):
+                tree._user_w[c] = w
+                if c == tree["columns"][-1]:
+                    tree.column(c, minwidth=min(w, tree._base_w.get(c, w)))
+
+    def press(e):
+        try:
+            tree._drag = tree.identify_region(e.x, e.y) == "separator"
+        except tk.TclError:
+            tree._drag = False
+    tree.bind("<ButtonPress-1>", press, add="+")
+    tree.bind("<ButtonRelease-1>", release, add="+")
+
+
+def _shift_wheel(tree):
+    """표 위에서 Shift + 휠 = 좌우 스크롤"""
+    def wheel(e):
+        d = -1 if (getattr(e, "delta", 0) > 0 or getattr(e, "num", 0) == 4) else 1
+        tree.xview_scroll(d * 3, "units")
+        return "break"
+    tree.bind("<Shift-MouseWheel>", wheel)
+    tree.bind("<Shift-Button-4>", wheel)
+    tree.bind("<Shift-Button-5>", wheel)
+
+
 def hscroll(tree):
-    """표에 가로 스크롤바를 붙이고 칸 너비를 마우스로 줄이거나 늘릴 수 있게.
-    마지막 칸만 창 너비에 맞춰 늘어나고(처음 너비보다 좁아지지 않음), 나머지 칸은 끌어서 조절한 너비 그대로.
-    칸 합이 표보다 넓으면 가로 스크롤바로 오른쪽을 볼 수 있음"""
+    """표에 가로 스크롤바를 붙이고, 칸 너비를 내용에 맞춤 (넘치면 가로 스크롤로 오른쪽까지 봄).
+    - 칸은 처음 정한 너비보다 좁아지지 않고, 가장 긴 글에 맞춰 넓어짐 (칸 하나 최대 FIT_MAX)
+    - 마지막 칸만 창 너비에 맞춰 늘어남. 칸 경계를 끌어서 조절한 너비는 그대로 유지
+    - Shift + 마우스 휠 = 좌우 스크롤"""
     if getattr(tree, "_hs", False) or tree.winfo_manager() != "grid":
         return
     tree._hs = True
@@ -107,11 +231,17 @@ def hscroll(tree):
         vsb.grid(in_=box, row=0, column=1, sticky="ns")
         vsb.lift(box)
     cols = list(tree["columns"])
+    tree._base_w = {c: int(tree.column(c, "width")) for c in cols}
+    tree._set_w, tree._user_w = dict(tree._base_w), {}
     for c in cols:
         tree.column(c, stretch=False)
     if cols:
         last = cols[-1]
         tree.column(last, stretch=True, minwidth=int(tree.column(last, "width")))
+    _wrap_fill(tree)
+    _track_user(tree)
+    _shift_wheel(tree)
+    _fit_soon(tree)
 
 
 def hscroll_all(root):
@@ -164,6 +294,11 @@ def help_icon(parent, text, under=None):
 def short_title(title, n=46):
     t = str(title or "")
     return t if len(t) <= n else t[:n - 1] + "…"
+
+
+def cell(text, n=None):
+    """표 칸 글: 자르지 않고 전체 (칸이 내용에 맞춰 넓어지고 가로 스크롤로 봄)"""
+    return str(text or "")
 
 
 def opts_text(line):
@@ -635,6 +770,11 @@ class StockTab(ttk.Frame):
         self.rows = S.pending_rows()
         self._update_batches()
         self.fill()
+        if hasattr(self.app, "alert_fr"):              # 출력 탭 '아직 안 뺀 줄' 띠도 같이
+            try:
+                self.app.after_idle(self.app.refresh_link_alert)
+            except Exception:
+                pass
         self.refresh_side()
         self.refresh_prefix()
         self._apply_texts()
@@ -814,8 +954,8 @@ class StockTab(ttk.Frame):
             else:
                 st, tag = "○ 연결됨", ("low" if low else "")
             self.tree.insert("", "end", iid=r["tid"], tags=(tag,) if tag else (), values=(
-                r["time"][5:16], r["receipt_id"], short_title(r["title"]), opts_text(r),
-                r["quantity"], short_title(r.get("product_name", ""), 40) if not r.get("why", "").startswith("상품") else "",
+                r["time"][5:16], r["receipt_id"], cell(r["title"]), opts_text(r),
+                r["quantity"], cell(r.get("product_name", ""), 40) if not r.get("why", "").startswith("상품") else "",
                 to or ("" if r["why"] else ""), n, stock_txt, st, S.row_vendor(r) if vshow else ""))
         self._show_empty()
         self._head_mark()
@@ -938,6 +1078,7 @@ class StockTab(ttk.Frame):
         S.code_ok([(r["listing_id"], r["title"]) for r in rows])
         self.refresh()
         self.app.flash(f"{len(rows)}줄을 '이대로 맞음'으로 표시했습니다.")
+        self.deduct_fixed({r["listing_id"] for r in rows})
 
     def skip(self, tids):
         if not messagebox.askyesno("차감 안 함", f"{len(tids)}줄을 차감 대기에서 뺄까요?\n(카페24 재고는 바뀌지 않습니다)\n\n"
@@ -961,6 +1102,48 @@ class StockTab(ttk.Frame):
         except Exception:
             pass
         self.app.flash("연결을 저장했습니다. 같은 상품·옵션은 다음부터 자동으로 계산됩니다.")
+
+    def deduct_fixed(self, lids):
+        """연결표에서 확인·연결을 마친 상품: 차감 대기 줄 중 이제 풀리는 줄을 바로 뺌 (관리 탭 '바로 차감'이 켜져 있을 때).
+        아직 안 풀리는 줄(새 옵션 연결 필요 등)은 그대로 두고 알림 (출력 탭 '아직 안 뺀 줄' 띠)"""
+        lids = {str(x) for x in lids or [] if x}
+        if not lids or not AD.setting_on() or AD.blocked_reason():
+            return
+        rows = [r for r in S.pending_rows() if r["listing_id"] in lids and r["status"] == "pending"]
+        if not rows:
+            return
+        if not any(not r["why"] for r in rows):
+            left = {}
+            for r in rows:
+                k = AD.REASON_TEXT.get(r["why"], r["why"])
+                left[k] = left.get(k, 0) + 1
+            self.app.flash("이 상품의 대기 줄은 아직 뺄 수 없습니다 — " + " · ".join(f"{k} {n}줄" for k, n in left.items()))
+            return
+        if self.app.busy:
+            self.app.flash("다른 작업이 끝나면 재고 탭에서 차감해 주세요 (확인한 상품의 대기 줄이 남아 있음).")
+            return
+        cfg, tids = self.app.cfg, {r["tid"] for r in rows}
+
+        def work(prog):
+            return AD.run_tids(tids, cfg, lambda p: prog(0, 0, p))
+
+        def done(res):
+            self.refresh()
+            try:
+                self.app.refresh_link_alert()
+            except Exception:
+                pass
+            if not isinstance(res, dict):
+                return
+            msg = f"확인한 상품의 차감 대기 줄 {res.get('done', 0)}개를 카페24에서 뺐습니다."
+            probs = AD.problems(res)
+            if probs:
+                messagebox.showwarning("재고 바로 차감 · 확인할 것 있음", msg + "\n\n⚠ " + "\n⚠ ".join(probs))
+            else:
+                self.app.flash(msg)
+            if res.get("short"):
+                ShortageWindow(self, res["short"], False, when="확인한 상품")
+        self.app.bg(work, done, "확인한 상품 재고 빼는 중...", progress=True)
 
     # ------------------------------------------------------------ 재고 불러오기·차감
     def do_preview(self):
@@ -1405,7 +1588,7 @@ class StockTab(ttk.Frame):
                     continue
                 e = m.get(lid, {})
                 self.mtree.insert("", "end", iid=lid, tags=("need",), values=(
-                    short_title(title, 60), short_title(e.get("product_name", ""), 40) or "-",
+                    cell(title, 60), cell(e.get("product_name", ""), 40) or "-",
                     "새 상품", self._nopt(e) if e else "-", f"{when[5:16]} 등록 · {state}"))
                 n += 1
         elif self.mview.get() == "code":
@@ -1420,7 +1603,7 @@ class StockTab(ttk.Frame):
                 if q and q not in t.lower() and q not in e.get("product_name", "").lower():
                     continue
                 self.mtree.insert("", "end", iid=lid, tags=("need",), values=(
-                    short_title(t, 60), short_title(e.get("product_name", ""), 40),
+                    cell(t, 60), cell(e.get("product_name", ""), 40),
                     {"each": "옵션마다 따로", "combo": "옵션 조합", "single": "옵션 상관없이"}.get(e.get("mode", "each"), ""),
                     self._nopt(e), f"⚠ 코드 다름: Etsy {cm[0]} ↔ 카페24 {cm[1]} — 다른 상품에 연결됐는지 확인 "
                                    "(머리글자만 다르면 '대응표'에 추가)"))
@@ -1437,7 +1620,7 @@ class StockTab(ttk.Frame):
                 if q and q not in t.lower() and q not in e.get("product_name", "").lower():
                     continue
                 self.mtree.insert("", "end", iid=lid, tags=("need",), values=(
-                    short_title(t, 60), short_title(e.get("product_name", ""), 40), "옵션마다 따로", self._nopt(e),
+                    cell(t, 60), cell(e.get("product_name", ""), 40), "옵션마다 따로", self._nopt(e),
                     " / ".join(iss)[:300]))
                 n += 1
         elif self.mview.get() == "mult":
@@ -1454,8 +1637,8 @@ class StockTab(ttk.Frame):
                 if q and q not in t.lower():
                     continue
                 self.mtree.insert("", "end", iid=lid, tags=("need",), values=(
-                    short_title(t, 60), short_title(e.get("product_name", ""), 40), "옵션마다 따로", self._nopt(e),
-                    f"옵션 {len(names)}개({', '.join(sorted(names))[:40]}) · 배수 {', '.join(map(str, big))}"
+                    cell(t, 60), cell(e.get("product_name", ""), 40), "옵션마다 따로", self._nopt(e),
+                    f"옵션 {len(names)}개({', '.join(sorted(names))}) · 배수 {', '.join(map(str, big))}"
                     " — 상품명 개수가 합친 개수면 배수 1이 맞음"))
                 n += 1
         elif self.mview.get() == "review":
@@ -1464,7 +1647,7 @@ class StockTab(ttk.Frame):
                 if q and q not in t.lower():
                     continue
                 self.mtree.insert("", "end", iid=lid, tags=("need",), values=(
-                    short_title(t, 60), short_title(e.get("product_name", ""), 40), "확인 필요", self._nopt(e),
+                    cell(t, 60), cell(e.get("product_name", ""), 40), "확인 필요", self._nopt(e),
                     " / ".join(reasons)[:200]))
                 n += 1
         elif self.mview.get() == "todo":
@@ -1473,7 +1656,7 @@ class StockTab(ttk.Frame):
                     continue
                 e = m.get(lid, {})
                 self.mtree.insert("", "end", iid=lid, tags=("need",), values=(
-                    short_title(title, 60), short_title(e.get("product_name", ""), 40) or "(못 찾음)",
+                    cell(title, 60), cell(e.get("product_name", ""), 40) or "(못 찾음)",
                     "일부만" if st == "partial" else "직접 연결", self._nopt(e), why))
                 n += 1
         else:
@@ -1485,7 +1668,7 @@ class StockTab(ttk.Frame):
                 if not e.get("product_no"):
                     continue
                 skip = sum(1 for v in self._vals(e) if v.get("skip"))
-                self.mtree.insert("", "end", iid=lid, values=(short_title(t, 60), short_title(e.get("product_name", ""), 40),
+                self.mtree.insert("", "end", iid=lid, values=(cell(t, 60), cell(e.get("product_name", ""), 40),
                                                               modes.get(e.get("mode", "each"), ""), self._nopt(e),
                                                               f"재고 풀어둠·안 뺌 {skip}개" if skip else ""))
                 n += 1
@@ -1545,6 +1728,7 @@ class StockTab(ttk.Frame):
             self.fill_map()
             self.app.refresh_link_alert()
             self.app.flash(f"새 상품 {len(auto)}개를 확인했습니다.")
+            self.deduct_fixed(auto)
             return
         if self.mview.get() == "code":
             if not sel:
@@ -1558,6 +1742,7 @@ class StockTab(ttk.Frame):
             self.fill_map()
             self.app.refresh_link_alert()
             self.app.flash(f"{len(sel)}개를 '이대로 맞음'으로 표시했습니다.")
+            self.deduct_fixed(sel)
             return
         if not sel:
             messagebox.showinfo("옵션 겹침 확인", "맞게 연결된 상품을 골라 주세요 (Ctrl·Shift+클릭으로 여러 개).")
@@ -1602,7 +1787,7 @@ class StockTab(ttk.Frame):
         self.xtree.delete(*self.xtree.get_children())
         ex = S.load_excluded()
         for lid, it in sorted(ex.items(), key=lambda kv: kv[1].get("time", ""), reverse=True):
-            self.xtree.insert("", "end", iid=lid, values=(short_title(it.get("title", ""), 90), lid, it.get("time", "")[:16]))
+            self.xtree.insert("", "end", iid=lid, values=(cell(it.get("title", ""), 90), lid, it.get("time", "")[:16]))
         self.xcount.configure(text=f"{len(ex):,}개")
 
     def copy_excluded(self):
@@ -1746,6 +1931,7 @@ class ReviewDialog(tk.Toplevel):
         except Exception:
             pass
         self.tab.app.flash("확인했습니다. 지금 모습을 새 기준으로 기억하고, 이 상품도 다시 차감합니다.")
+        self.tab.deduct_fixed([self.lid])
 
     def edit(self):
         lid = self.lid
@@ -1793,7 +1979,7 @@ class ChangesWindow(tk.Toplevel):
         tree.tag_configure("worse", foreground=T.RED)
         for i, x in enumerate(items):
             tree.insert("", "end", iid=str(i), tags=("worse",) if x["worse"] else (), values=(
-                f"{x['receipt_id']}  {x['name']}", short_title(x["product_name"], 44), x["label"], x["before"], x["after"],
+                f"{x['receipt_id']}  {x['name']}", cell(x["product_name"], 44), x["label"], x["before"], x["after"],
                 x["time"]))
         tree.grid(row=1, column=0, sticky="nsew")
         self.tree = tree
@@ -1892,7 +2078,7 @@ class PreviewWindow(tk.Toplevel):
             st = self.STATE.get(it["state"], it["state"])
             if it["note"] and it["state"] in ("ded", "short"):
                 st = f"{st} · {it['note']}" if it["state"] == "ded" else f"⚠ {it['note']}"
-            vals = [short_title(it["product_name"], 40), it["label"]] + ([it["vendor"]] if vshow else []) + \
+            vals = [cell(it["product_name"], 40), it["label"]] + ([it["vendor"]] if vshow else []) + \
                    [num(it["before"]), it["n"] if it["state"] in ("ded", "unknown", "short") else f"({it['n']})",
                     num(it["after"]) if it["state"] in ("ded", "short") else "-", st]
             tag = "bad" if it["state"] in ("short", "short_row") else ("muted" if it["state"] in ("plenty", "skip") else "")
@@ -2049,7 +2235,7 @@ class ManualWindow(tk.Toplevel):
                 self.tree.insert("", "end", iid=f"{it['tid']}#{k}", values=(
                     ("☑" if it["tid"] in self.picked else "☐") if first else "",
                     f"{it['receipt_id']}  {it['name']}" if first else "", it["product_name"] if first else "",
-                    lab, n, short_title(it["title"], 40) if first else ""))
+                    lab, n, cell(it["title"], 40) if first else ""))
         ok = bool(self.picked) and not self.practice
         for b in (self.b_done, self.b_skip):
             b.state(["!disabled"] if ok else ["disabled"])
@@ -2176,7 +2362,7 @@ class ShortageWindow(tk.Toplevel):
             for o in it["orders"]:
                 cov = o.get("covered")
                 self.tree.insert("", "end", iid=f"o{k}:{o['tid']}", tags=() if cov else ("buy",), values=(
-                    f"     주문 {o['receipt_id']}  {o['name']}  ·  {o['title'][:40]}", S.unit_n(o["n"], su),
+                    f"     주문 {o['receipt_id']}  {o['name']}  ·  {o['title']}", S.unit_n(o["n"], su),
                     "재고로 채움" if cov else f"사입 필요 {S.unit_qty(o['n'], su)}"))
 
     def copy(self):
@@ -2937,6 +3123,10 @@ class ConnectDialog(tk.Toplevel):
         S.save_map(self.map)
         self.destroy()
         self.on_saved()
+        try:                                     # 연결을 마친 상품의 차감 대기 줄 → 바로 차감이 켜져 있으면 바로 뺌
+            self.tab.deduct_fixed([self.line["listing_id"]])
+        except Exception as ex:
+            op.log.warning(f"[바로 차감] 연결 뒤 차감 실패: {ex}")
 
     def _learn_valmap(self, by_label):
         """직접 고른 품목이 대응표에 없으면 '앞으로 이 값도 찾을까요?' (대응표에 있는 단어만)"""

@@ -74,6 +74,8 @@ class LabelTab(ttk.Frame):
         self.blist.tag_configure("done", foreground=T.DIM)
         self.blist.tag_configure("deleted", foreground=T.DIM, background="#F4F4F2")
         self.blist.grid(row=2, column=0, sticky="we")
+        import gui_stock                                   # 가로 스크롤 + 칸 너비를 내용에 맞춤
+        gui_stock.hscroll(self.blist)
         self.blist.bind("<Button-1>", self.toggle_batch)
         self.blist.bind("<Button-3>", self.batch_menu)
         self.bmenu = tk.Menu(self, tearoff=0, font=T.f(10))

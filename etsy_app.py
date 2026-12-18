@@ -573,6 +573,12 @@ class App(tk.Tk):
         for key, text in self._alerts.items():
             if key == "conn_fail" and "conn" in self._alerts:
                 continue
+            if key == "pending":                           # 아직 안 뺀 줄: 누르면 재고 탭 차감 대기로
+                box = T.RoundBox(self.alert_fr, text=text, fill=T.ORANGE, fg="white", under=T.BG)
+                box.configure(cursor="hand2")
+                box.bind("<Button-1>", lambda e: self.goto_pending())
+                box.pack(fill="x", pady=(0, 6))
+                continue
             if key == "link":                              # 연결 확인 알림: 누르면 재고 탭 연결표로
                 box = T.RoundBox(self.alert_fr, text=text, fill=T.ORANGE if not text.startswith("연결 확인 중") else "#8A8F98",
                                  fg="white", under=T.BG)
@@ -599,11 +605,45 @@ class App(tk.Tk):
                                         "보통 몇 초면 끝납니다. (새 상품은 자동 연결을 시도합니다)")
             else:
                 self._alerts.pop("link", None)
+            self._pending_alert()
             self._render_alerts()
         except Exception as e:
             op.log.warning(f"[연결 확인 알림] {e}")
         if schedule:
             self.after(60_000, lambda: self.refresh_link_alert(schedule=True))
+
+    def _pending_alert(self):
+        """출력했지만 아직 카페24 재고에서 안 뺀 줄 (차감 대기) → 출력 탭 주황 띠"""
+        try:
+            import stock as S
+            rows = [r for r in S.pending_rows() if not r.get("excluded")]
+        except Exception as e:
+            op.log.warning(f"[안 뺀 줄 알림] {e}")
+            return
+        if not rows:
+            self._alerts.pop("pending", None)
+            return
+        why = {}
+        for r in rows:
+            k = AD.REASON_TEXT.get(r["why"], r["why"]) if r["why"] else "바로 뺄 수 있음"
+            why[k] = why.get(k, 0) + 1
+        self._alerts["pending"] = (f"⚠ 출력했지만 아직 카페24 재고에서 안 뺀 줄 {len(rows)}개 — "
+                                   + " · ".join(f"{k} {n}" for k, n in why.items())
+                                   + "\n누르면 재고 탭 차감 대기로 갑니다.")
+
+    def goto_pending(self):
+        st = self.stock_tab
+        self.show_tab("stock")
+        try:
+            st.sub.select(0)
+            vals = list(st.batch_cb.cget("values"))
+            if vals:
+                st.batch.set(vals[0])                      # '전체' — 남은 줄을 모두 보이게
+            st.pick_none()
+            st.fill()
+            st.refresh_side(light=True)
+        except Exception as e:
+            op.log.warning(f"[안 뺀 줄 알림] 이동 오류: {e}")
 
     def goto_link(self):
         a = W.alert_summary()
@@ -834,6 +874,8 @@ class App(tk.Tk):
             self.blist.column(c, width=w, anchor="w" if c != "country" else "center")
         self.blist.grid(row=2, column=0, columnspan=3, sticky="nsew", pady=(8, 0))
         hf.rowconfigure(2, weight=1)
+        for tv in (self.board, self.hist, self.blist):     # 가로 스크롤 + 칸 너비를 내용에 맞춤 (Shift+휠 = 좌우)
+            gui_stock.hscroll(tv)
         self.action_buttons = [b, b1, b2, b3, b4, b7, b8, b9, b10, b12, b13, b14, bs, br]
 
     def _render_tiles(self, todo):

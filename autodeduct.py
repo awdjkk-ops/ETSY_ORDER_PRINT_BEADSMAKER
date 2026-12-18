@@ -8,8 +8,8 @@
 연습 모드·테스트 모드가 켜져 있으면 하지 않습니다."""
 import orderprint as op
 
-REASON_TEXT = {"연결 필요": "연결 필요", "품목 연결 필요": "연결 필요 (품목)", "확인 필요": "바뀐 상품 확인 필요",
-               "코드 다름": "코드 다름"}
+REASON_TEXT = {"연결 필요": "연결 필요", "상품 연결 필요": "연결 필요", "품목 연결 필요": "연결 필요 (품목)",
+               "옵션 연결 필요": "옵션 연결 필요", "확인 필요": "바뀐 상품 확인 필요", "코드 다름": "코드 다름"}
 
 
 def setting_on():
@@ -32,6 +32,11 @@ def _tids(receipts):
 def run(receipts, cfg, stage=None):
     """방금 뽑은 주문들의 재고를 바로 차감. 돌려줌(요약, json으로 저장 가능):
     {on, skipped, err, lines, done, left: {이유: 줄 수}, short: [사입 품목], fixed_low: [문구], manual}"""
+    return run_tids(_tids(receipts), cfg, stage)
+
+
+def run_tids(tids, cfg, stage=None):
+    """차감 대기 줄(주문 줄 번호)을 바로 차감 — 출력 직후, 또는 연결표에서 확인·연결을 마친 상품의 대기 줄"""
     out = {"on": setting_on(), "skipped": "", "err": "", "lines": 0, "done": 0, "left": {}, "short": [],
            "fixed_low": [], "manual": 0}
     if not out["on"]:
@@ -40,7 +45,7 @@ def run(receipts, cfg, stage=None):
     if why:
         out["skipped"] = why
         return out
-    tids = _tids(receipts)
+    tids = {str(t) for t in tids or []}
     if not tids:
         return out
     import cafe24 as C
